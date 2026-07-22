@@ -54,6 +54,7 @@ class UsageTracer(Generic[FunctionParams, ReturnType], Coroutine[Any, None, Retu
         yield from generator
 
     def __await__(self) -> Generator[Any, None, ReturnType]:
+        self.flags['used'] = True
         return self.coroutine.__await__()  # pragma: no cover
 
     def __invert__(self) -> ReturnType:
