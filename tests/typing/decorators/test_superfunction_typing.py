@@ -63,6 +63,25 @@ def test_superfunction_deduced_return_type_async() -> None:
 
 
 @pytest.mark.mypy_testing
+def test_superfunction_preserves_types_for_direct_await() -> None:
+    """
+    Direct await preserves the result type and ParamSpec: a valid call reveals
+    int, while mistyped positional and keyword-only arguments are rejected.
+    """
+    @superfunction
+    def typed_superfunction(arg: float, *, kwarg: int = 0) -> int:  # noqa: ARG001
+        with sync_context:
+            return 1
+        with async_context:
+            return 2
+
+    async def check_direct_await_types() -> None:
+        reveal_type(await typed_superfunction(1.0, kwarg=1)) # N: Revealed type is "builtins.int"
+        await typed_superfunction(None, kwarg=1) # E: Argument 1 to "typed_superfunction" has incompatible type "None"; expected "float"
+        await typed_superfunction(1.0, kwarg=None) # E: Argument "kwarg" to "typed_superfunction" has incompatible type "None"; expected "int"
+
+
+@pytest.mark.mypy_testing
 def test_superfunction_param_spec_fail_on_incorrect_arg_type_sync() -> None:
     """
     Reject a synchronous tilde call to a superfunction when the first positional argument has the wrong type.

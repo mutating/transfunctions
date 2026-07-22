@@ -1,6 +1,8 @@
+import asyncio
+import gc
 import io
 import sys
-from asyncio import run
+from asyncio import run, sleep
 from contextlib import redirect_stdout
 
 import pytest
@@ -1098,3 +1100,411 @@ def test_use_decorator_without_at():
 
     with pytest.raises(WrongDecoratorSyntaxError, match=match("The @superfunction decorator can only be used with the '@' symbol. Don't use it as a regular function. Also, don't rename it.")):
         list(function())
+
+
+@pytest.fixture
+def no_async_diagnostics(monkeypatch, recwarn):
+    """
+    Fail on unraisable exceptions or RuntimeWarnings. The first collection
+    finalizes unreachable objects left by earlier tests before diagnostics are
+    reset, so their delayed warnings are not attributed to this test. The
+    second collection exposes diagnostics delayed by this test.
+    """
+    gc.collect()
+    unraisable = []
+
+    def capture_unraisable(error):
+        unraisable.append(
+            (type(error.exc_value).__name__, str(error.exc_value)),
+        )
+
+    monkeypatch.setattr(sys, 'unraisablehook', capture_unraisable)
+    recwarn.clear()
+
+    yield
+
+    gc.collect()
+    runtime_warnings = [
+        warning
+        for warning in recwarn
+        if issubclass(warning.category, RuntimeWarning)
+    ]
+    assert unraisable == []
+    assert runtime_warnings == []
+
+
+def test_superfunction_can_be_awaited_directly():
+    """
+    Directly awaiting a temporary superfunction call forwards its argument and
+    returns the async result.
+    """
+    @superfunction
+    def function(value):
+        with async_context:
+            return f'async:{value}'
+
+    async def await_function():
+        return await function('value')
+
+    assert run(await_function()) == 'async:value'
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_direct_await_is_not_treated_as_an_unused_call():
+    """
+    Direct await completes without unused-call handling or delayed
+    garbage-collection diagnostics.
+    """
+    @superfunction
+    def function():
+        with async_context:
+            return 'result'
+
+    async def await_function():
+        return await function()
+
+    assert run(await_function()) == 'result'
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_direct_await_preserves_argument_across_await_it():
+    """
+    Direct await preserves an argument across the await_it suspension forced by
+    sleep(0) and uses it in the result.
+    """
+    async def double_after_suspension(value):
+        await sleep(0)
+        return value * 2
+
+    @superfunction
+    def function(value):
+        with async_context:
+            return await_it(double_after_suspension(value))
+
+    async def await_function():
+        return await function(21)
+
+    assert run(await_function()) == 42
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_direct_await_uses_only_async_branch_when_tilde_syntax_is_disabled():
+    """
+    With tilde syntax disabled, direct await selects only the async branch,
+    preventing finalization from running the synchronous fallback before the
+    iterator advances.
+    """
+    events = []
+
+    @superfunction(tilde_syntax=False)
+    def function():
+        with sync_context:
+            events.append('sync')
+        with async_context:
+            events.append('async')
+            return 'result'
+        with generator_context:
+            events.append('generator')
+            yield
+
+    async def await_function():
+        return await function()
+
+    assert run(await_function()) == 'result'
+    gc.collect()
+
+    assert events == ['async']
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_await_iterator_remains_usable_after_call_reference_is_released():
+    """
+    With tilde syntax disabled, deleting the call reference and collecting
+    garbage leaves its await iterator usable without synchronous fallback; no
+    particular object must be finalized.
+    """
+    sync_events = []
+
+    @superfunction(tilde_syntax=False)
+    def function():
+        with sync_context:
+            sync_events.append('sync')
+        with async_context:
+            return 'result'
+
+    call = function()
+    iterator = call.__await__()
+    del call
+    gc.collect()
+
+    try:
+        with pytest.raises(StopIteration) as completion_info:
+            next(iterator)
+    finally:
+        iterator.close()
+
+    del iterator
+    gc.collect()
+
+    assert completion_info.value.value == 'result'
+    assert sync_events == []
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+@pytest.mark.parametrize('tilde_syntax', [True, False])
+def test_closing_unstarted_await_iterator_does_not_trigger_unused_call_handling(
+    tilde_syntax,
+):
+    """
+    For either tilde setting, deleting the call reference after obtaining an
+    await iterator triggers no unused-call handling. Closing the unstarted
+    iterator runs no branch and emits no unraisable exception or RuntimeWarning.
+    """
+    events = []
+
+    @superfunction(tilde_syntax=tilde_syntax)
+    def function():
+        with sync_context:
+            events.append('sync')
+        with async_context:
+            events.append('async')
+
+    call = function()
+    iterator = call.__await__()
+
+    del call
+    gc.collect()
+    iterator.close()
+    del iterator
+    gc.collect()
+
+    assert events == []
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+@pytest.mark.parametrize('tilde_syntax', [True, False])
+def test_throwing_into_unstarted_await_iterator_does_not_trigger_unused_call_handling(
+    tilde_syntax,
+):
+    """
+    For either tilde setting, deleting the call reference after obtaining an
+    await iterator triggers no unused-call handling. Throwing the sentinel
+    before its first step propagates the same exception, runs no branch, and
+    emits no unraisable exception or RuntimeWarning.
+    """
+    class ExpectedError(Exception):
+        pass
+
+    events = []
+    expected_error = ExpectedError('expected')
+
+    @superfunction(tilde_syntax=tilde_syntax)
+    def function():
+        with sync_context:
+            events.append('sync')
+        with async_context:
+            events.append('async')
+
+    call = function()
+    iterator = call.__await__()
+
+    del call
+    gc.collect()
+    try:
+        with pytest.raises(ExpectedError) as exception_info:
+            iterator.throw(expected_error)
+    finally:
+        iterator.close()
+
+    del iterator
+    gc.collect()
+
+    assert exception_info.value is expected_error
+    assert events == []
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_direct_await_propagates_async_exception_and_runs_finally():
+    """
+    With tilde syntax disabled, direct await propagates the same post-suspension
+    exception and runs finally once without synchronous fallback.
+    """
+    class ExpectedError(Exception):
+        pass
+
+    events = []
+    expected_error = ExpectedError('expected')
+
+    @superfunction(tilde_syntax=False)
+    def function():
+        with sync_context:
+            events.append('sync')
+        with async_context:
+            events.append('async')
+            try:
+                await_it(sleep(0))
+                raise expected_error
+            finally:
+                events.append('finally')
+
+    async def await_function():
+        await function()
+
+    with pytest.raises(ExpectedError) as exception_info:
+        run(await_function())
+    gc.collect()
+
+    assert exception_info.value is expected_error
+    assert events == ['async', 'finally']
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_direct_await_propagates_cancellation_and_runs_finally():
+    """
+    After an event confirms suspension, cancellation propagates through direct
+    await; finally runs once without synchronous fallback.
+    """
+    events = []
+
+    @superfunction(tilde_syntax=False)
+    def function(started_event, release_event):
+        with sync_context:
+            events.append('sync')
+        with async_context:
+            events.append('async')
+            try:
+                started_event.set()
+                await_it(release_event.wait())
+            finally:
+                events.append('finally')
+
+    async def await_function(started_event, release_event):
+        await function(started_event, release_event)
+
+    async def cancel_while_suspended():
+        timeout_seconds = 5
+        started_event = asyncio.Event()
+        release_event = asyncio.Event()
+        direct_await_task = asyncio.create_task(
+            await_function(started_event, release_event),
+        )
+        started_waiter = asyncio.create_task(started_event.wait())
+
+        try:
+            done, _ = await asyncio.wait(
+                {direct_await_task, started_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+                timeout=timeout_seconds,
+            )
+            assert done == {started_waiter}
+
+            direct_await_task.cancel()
+            finished, _ = await asyncio.wait(
+                {direct_await_task},
+                timeout=timeout_seconds,
+            )
+            assert direct_await_task in finished
+            with pytest.raises(asyncio.CancelledError):
+                direct_await_task.result()
+        finally:
+            release_event.set()
+            for child_task in (direct_await_task, started_waiter):
+                child_task.cancel()
+            _, pending = await asyncio.wait(
+                {direct_await_task, started_waiter},
+                timeout=timeout_seconds,
+            )
+            assert pending == set()
+            await asyncio.gather(
+                direct_await_task,
+                started_waiter,
+                return_exceptions=True,
+            )
+
+    run(cancel_while_suspended())
+    gc.collect()
+
+    assert events == ['async', 'finally']
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_superfunction_can_await_another_superfunction():
+    """
+    A superfunction can await a temporary call to another through await_it;
+    asyncio.run returns the inner result, and only async branches run.
+    """
+    events = []
+
+    @superfunction
+    def inner(value):
+        with sync_context:
+            events.append('inner-sync')
+        with async_context:
+            events.append('inner-async')
+            return value * 2
+
+    @superfunction
+    def outer(value):
+        with sync_context:
+            events.append('outer-sync')
+        with async_context:
+            events.append('outer-async')
+            return await_it(inner(value))
+
+    assert run(outer(21)) == 42
+    gc.collect()
+
+    assert events == ['outer-async', 'inner-async']
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_unused_call_with_tilde_syntax_disabled_runs_only_after_last_reference_is_released(
+):
+    """
+    With tilde syntax disabled, an unused call stays inert until its last
+    reference is released, then finalization runs only the synchronous branch
+    once.
+    """
+    events = []
+
+    @superfunction(tilde_syntax=False)
+    def function():
+        with sync_context:
+            events.append('sync')
+        with async_context:
+            events.append('async')
+        with generator_context:
+            events.append('generator')
+            yield
+
+    call = function()
+    gc.collect()
+    assert events == []
+
+    del call
+    gc.collect()
+
+    assert events == ['sync']
+
+
+@pytest.mark.usefixtures('no_async_diagnostics')
+def test_asyncio_run_does_not_fall_back_to_sync_when_tilde_syntax_is_disabled(
+):
+    """
+    A tilde-disabled call passed to asyncio.run uses UsageTracer.send(), not
+    __await__(); async_option marks it used, so only the async branch runs.
+    """
+    events = []
+
+    @superfunction(tilde_syntax=False)
+    def function():
+        with sync_context:
+            events.append('sync')
+        with async_context:
+            events.append('async')
+            return 'result'
+
+    assert run(function()) == 'result'
+    gc.collect()
+
+    assert events == ['async']
